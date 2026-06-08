@@ -31,6 +31,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
+import com.litert.server.auth.ApiKeyManager
+import com.litert.server.auth.LicenseValidator
+import com.litert.server.auth.UsageTracker
 import com.litert.server.data.*
 import com.litert.server.download.GemmaVariant
 import com.litert.server.download.ModelDownloadManager
@@ -91,14 +94,20 @@ class MainActivity : ComponentActivity() {
                 LLMForegroundService.ACTION_ENGINE_READY -> {
                     val port = intent.getIntExtra(LLMForegroundService.EXTRA_SERVER_PORT, 8080)
                     val isGpu = intent.getBooleanExtra(LLMForegroundService.EXTRA_IS_GPU, true)
-                    // Grab the engine reference from the service singleton
                     liteRTEngine = LLMForegroundService.engineInstance
+
+                    val licVal = LLMForegroundService.licenseValidator
+                    val keyMgr = LLMForegroundService.apiKeyManager
+                    val tracker = LLMForegroundService.usageTracker
+
                     appState = appState.copy(
                         status = AppStatus.READY,
                         isServerRunning = true,
                         serverPort = port,
                         isGpuBackend = isGpu,
-                        engineReady = true
+                        engineReady = true,
+                        licenseInfo = licVal?.getLicenseInfo() ?: appState.licenseInfo,
+                        apiKeyCount = keyMgr?.getKeys()?.count { it.isActive } ?: 0
                     )
                 }
                 LLMForegroundService.ACTION_ENGINE_ERROR -> {
@@ -229,12 +238,20 @@ class MainActivity : ComponentActivity() {
                         isRunning = appState.isServerRunning,
                         port = appState.serverPort,
                         requestLog = appState.requestLog,
+                        licenseInfo = appState.licenseInfo,
                         onToggle = ::toggleServer
                     )
                     3 -> SettingsScreen(
                         modelPath = downloadManager.getModelPath(),
                         isGpu = appState.isGpuBackend,
-                        onClearCache = { downloadManager.deleteModel(); checkModelAndUpdateState() }
+                        licenseInfo = appState.licenseInfo,
+                        apiKeyCount = appState.apiKeyCount,
+                        onClearCache = { downloadManager.deleteModel(); checkModelAndUpdateState() },
+                        onLicenseActivated = {
+                            LLMForegroundService.licenseValidator?.let { v ->
+                                appState = appState.copy(licenseInfo = v.getLicenseInfo())
+                            }
+                        }
                     )
                 }
             }

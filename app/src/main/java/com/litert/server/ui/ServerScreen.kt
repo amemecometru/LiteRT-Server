@@ -12,6 +12,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -23,6 +25,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.litert.server.auth.LicenseInfo
 import com.litert.server.data.RequestLogEntry
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -33,6 +36,7 @@ fun ServerScreen(
     isRunning: Boolean,
     port: Int,
     requestLog: List<RequestLogEntry>,
+    licenseInfo: LicenseInfo = LicenseInfo(),
     onToggle: () -> Unit
 ) {
     val context = LocalContext.current
@@ -89,6 +93,32 @@ fun ServerScreen(
             }
         }
 
+        // License banner
+        if (!licenseInfo.isActive) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF3A2A00)),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Lock, contentDescription = null, tint = Color(0xFFF59E0B))
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column {
+                        Text("API License Required", color = Color(0xFFF59E0B), fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Activate a LogiclemonAI license in Settings to enable API access",
+                            color = Color(0xFFA67C00),
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+        }
+
         Spacer(modifier = Modifier.height(20.dp))
 
         // Curl examples
@@ -112,6 +142,13 @@ fun ServerScreen(
                     }) {
                         Icon(Icons.Default.ContentCopy, contentDescription = "Copy", tint = GreenPrimary)
                     }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    "All requests require Authorization header",
+                    color = Color.Gray,
+                    fontSize = 11.sp
+                )
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
@@ -167,13 +204,23 @@ fun RequestLogRow(entry: RequestLogEntry) {
 private fun curlExample(port: Int) = """
 curl -X POST http://localhost:$port/chat \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-lrt-<your-api-key>" \
   -d '{"message":"Hello!"}'
 
+# Health check (no auth required)
 curl http://localhost:$port/health
+
+# OpenAI-compatible
+curl -X POST http://localhost:$port/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-lrt-<your-api-key>" \
+  -d '{"model":"gemma-4-e2b","messages":[{"role":"user","content":"Hello"}],"stream":false}'
 
 curl -X POST http://localhost:$port/vision \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-lrt-<your-api-key>" \
   -d '{"imagePath":"/sdcard/photo.jpg","prompt":"Describe this"}'
 
-curl -X POST http://localhost:$port/reset
+curl -X POST http://localhost:$port/reset \
+  -H "Authorization: Bearer sk-lrt-<your-api-key>"
 """.trimIndent()

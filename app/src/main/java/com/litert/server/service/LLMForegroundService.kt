@@ -8,6 +8,10 @@ import android.content.Intent
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.ServiceCompat
+import com.litert.server.auth.ApiKeyManager
+import com.litert.server.auth.LicenseValidator
+import com.litert.server.auth.RateLimiter
+import com.litert.server.auth.UsageTracker
 import com.litert.server.data.RequestLogEntry
 import com.litert.server.engine.LiteRTEngine
 import kotlinx.coroutines.CoroutineScope
@@ -30,12 +34,20 @@ class LLMForegroundService : Service() {
         const val EXTRA_SERVER_PORT = "server_port"
         const val EXTRA_IS_GPU = "is_gpu"
 
-        /**
-         * Shared engine reference so MainActivity can call it directly for in-app chat/vision.
-         * Set when engine is ready, cleared on service destroy.
-         */
         @Volatile
         var engineInstance: LiteRTEngine? = null
+            private set
+
+        @Volatile
+        var licenseValidator: LicenseValidator? = null
+            private set
+
+        @Volatile
+        var apiKeyManager: ApiKeyManager? = null
+            private set
+
+        @Volatile
+        var usageTracker: UsageTracker? = null
             private set
     }
 
@@ -65,17 +77,36 @@ class LLMForegroundService : Service() {
                     return@launch
                 }
 
+                val licVal = LicenseValidator(applicationContext)
+                val keyMgr = ApiKeyManager(applicationContext)
+                val tracker = UsageTracker(applicationContext)
+                val limiter = RateLimiter(maxRequests = 60, windowMs = 60_000L)
+
+                licenseValidator = licVal
+                apiKeyManager = keyMgr
+                usageTracker = tracker
+
                 val requestLog = mutableListOf<RequestLogEntry>()
-                val server = HttpApiServer(engine) { entry ->
+                val server = HttpApiServer(
+                    engine = engine,
+                    licenseValidator = licVal,
+                    apiKeyManager = keyMgr,
+                    usageTracker = tracker,
+                    rateLimiter = limiter
+                ) { entry ->
                     synchronized(requestLog) { requestLog.add(entry) }
                 }
                 val port = server.start()
                 apiServer = server
 
-                // Expose engine to MainActivity before broadcasting ready
                 engineInstance = engine
 
-                updateNotification("LiteRT Server Running — localhost:$port")
+                val statusText = if (licVal.isLicensed()) {
+                    "localhost:$port — API active"
+                } else {
+                    "localhost:$port — license required"
+                }
+                updateNotification("LiteRT Server Running — $statusText")
                 broadcastReady(port, engine.getBackend() == "GPU")
             } catch (e: Exception) {
                 Log.e(TAG, "Service error", e)
@@ -141,6 +172,9 @@ class LLMForegroundService : Service() {
 
     override fun onDestroy() {
         engineInstance = null
+        licenseValidator = null
+        apiKeyManager = null
+        usageTracker = null
         apiServer?.stop()
         llmEngine?.shutdown()
         scope.cancel()

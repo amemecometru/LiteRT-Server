@@ -1,5 +1,10 @@
 package com.litert.server.service
 
+import com.litert.server.auth.ApiKey
+import com.litert.server.auth.ApiKeyManager
+import com.litert.server.auth.LicenseValidator
+import com.litert.server.auth.RateLimiter
+import com.litert.server.auth.UsageTracker
 import com.litert.server.data.ChatRequest
 import com.litert.server.data.ChatResponse
 import com.litert.server.data.ErrorResponse
@@ -17,6 +22,7 @@ import com.litert.server.data.RequestLogEntry
 import com.litert.server.data.VisionRequest
 import com.litert.server.engine.LiteRTEngine
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.call
@@ -40,11 +46,21 @@ import kotlinx.serialization.json.Json
 
 class HttpApiServer(
     private val engine: LiteRTEngine,
+    private val licenseValidator: LicenseValidator,
+    private val apiKeyManager: ApiKeyManager,
+    private val usageTracker: UsageTracker,
+    private val rateLimiter: RateLimiter,
     private val onRequest: (RequestLogEntry) -> Unit
 ) {
     private var server: ApplicationEngine? = null
     var port: Int = 8080
         private set
+
+    data class AuthResult(
+        val apiKey: ApiKey?,
+        val error: Pair<HttpStatusCode, ErrorResponse>?,
+        val keyId: String?
+    )
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -68,23 +84,23 @@ class HttpApiServer(
                     }
 
                     routing {
-
-                        // ── health ──────────────────────────────────────────
                         get("/health") {
-                            call.respond(
-                                HealthResponse(
-                                    status = "ok",
-                                    model = "gemma-4-E2B",
-                                    gpu = engine.getBackend() == "GPU",
-                                    ready = engine.isReady
-                                )
+                            val health = HealthResponse(
+                                status = "ok",
+                                model = "gemma-4-E2B",
+                                gpu = engine.getBackend() == "GPU",
+                                ready = engine.isReady
                             )
+                            call.respond(health)
                         }
 
-                        // ── OpenAI-compatible v1 routes ──────────────────────
                         route("/v1") {
-
                             get("/models") {
+                                val auth = authenticate(call.request.headers[HttpHeaders.Authorization])
+                                if (auth.error != null) {
+                                    call.respond(auth.error.first, auth.error.second)
+                                    return@get
+                                }
                                 call.respond(
                                     OaiModelsResponse(
                                         data = listOf(
@@ -95,6 +111,11 @@ class HttpApiServer(
                             }
 
                             post("/chat/completions") {
+                                val auth = authenticate(call.request.headers[HttpHeaders.Authorization])
+                                if (auth.error != null) {
+                                    call.respond(auth.error.first, auth.error.second)
+                                    return@post
+                                }
                                 if (!engine.isReady) {
                                     call.respond(
                                         HttpStatusCode.ServiceUnavailable,
@@ -105,16 +126,15 @@ class HttpApiServer(
 
                                 val req = call.receive<OaiChatRequest>()
                                 val start = System.currentTimeMillis()
-
-                                // Build prompt from message history
                                 val prompt = req.messages.joinToString("\n") {
                                     "${it.role}: ${it.content}"
                                 } + "\nassistant:"
+                                val promptTokens = usageTracker.estimateTokenCount(prompt)
 
                                 if (req.stream) {
                                     val reqId = "chatcmpl-${System.currentTimeMillis()}"
                                     call.respondTextWriter(contentType = ContentType.Text.EventStream) {
-                                        // First chunk carries the role
+                                        var tokenCount = 0
                                         val firstChunk = OaiStreamChunk(
                                             id = reqId,
                                             created = System.currentTimeMillis() / 1000,
@@ -130,6 +150,7 @@ class HttpApiServer(
                                         flush()
 
                                         engine.generateText(prompt).collect { token ->
+                                            tokenCount++
                                             val chunk = OaiStreamChunk(
                                                 id = reqId,
                                                 created = System.currentTimeMillis() / 1000,
@@ -145,7 +166,6 @@ class HttpApiServer(
                                             flush()
                                         }
 
-                                        // Final stop chunk
                                         val stopChunk = OaiStreamChunk(
                                             id = reqId,
                                             created = System.currentTimeMillis() / 1000,
@@ -161,14 +181,33 @@ class HttpApiServer(
                                         write("data: ${json.encodeToString(stopChunk)}\n\n")
                                         write("data: [DONE]\n\n")
                                         flush()
+
+                                        val ms = System.currentTimeMillis() - start
+                                        auth.keyId?.let { usageTracker.trackTokens(it, promptTokens, tokenCount) }
+                                        onRequest(
+                                            RequestLogEntry(
+                                                endpoint = "/v1/chat/completions",
+                                                responseTimeMs = ms,
+                                                statusCode = 200,
+                                                apiKeyId = auth.keyId,
+                                                tokensGenerated = tokenCount
+                                            )
+                                        )
                                     }
-                                    val ms = System.currentTimeMillis() - start
-                                    onRequest(RequestLogEntry(endpoint = "/v1/chat/completions", responseTimeMs = ms, statusCode = 200))
                                 } else {
                                     val tokens = engine.generateText(prompt).toList()
                                     val content = tokens.joinToString("")
                                     val ms = System.currentTimeMillis() - start
-                                    onRequest(RequestLogEntry(endpoint = "/v1/chat/completions", responseTimeMs = ms, statusCode = 200))
+                                    auth.keyId?.let { usageTracker.trackTokens(it, promptTokens, tokens.size) }
+                                    onRequest(
+                                        RequestLogEntry(
+                                            endpoint = "/v1/chat/completions",
+                                            responseTimeMs = ms,
+                                            statusCode = 200,
+                                            apiKeyId = auth.keyId,
+                                            tokensGenerated = tokens.size
+                                        )
+                                    )
                                     call.respond(
                                         OaiChatResponse(
                                             id = "chatcmpl-${System.currentTimeMillis()}",
@@ -187,8 +226,12 @@ class HttpApiServer(
                             }
                         }
 
-                        // ── Legacy routes (kept for backward compat) ─────────
                         post("/chat") {
+                            val auth = authenticate(call.request.headers[HttpHeaders.Authorization])
+                            if (auth.error != null) {
+                                call.respond(auth.error.first, auth.error.second)
+                                return@post
+                            }
                             val start = System.currentTimeMillis()
                             val req = call.receive<ChatRequest>()
                             if (!engine.isReady) {
@@ -198,16 +241,31 @@ class HttpApiServer(
                                 )
                                 return@post
                             }
+                            val promptTokens = usageTracker.estimateTokenCount(req.message)
                             val tokens = engine.generateText(req.message).toList()
                             val response = tokens.joinToString("")
                             val ms = System.currentTimeMillis() - start
-                            onRequest(RequestLogEntry(endpoint = "/chat", responseTimeMs = ms, statusCode = 200))
+                            auth.keyId?.let { usageTracker.trackTokens(it, promptTokens, tokens.size) }
+                            onRequest(
+                                RequestLogEntry(
+                                    endpoint = "/chat",
+                                    responseTimeMs = ms,
+                                    statusCode = 200,
+                                    apiKeyId = auth.keyId,
+                                    tokensGenerated = tokens.size
+                                )
+                            )
                             call.respond(
                                 ChatResponse(response = response, tokens = tokens.size, ms = ms)
                             )
                         }
 
                         post("/vision") {
+                            val auth = authenticate(call.request.headers[HttpHeaders.Authorization])
+                            if (auth.error != null) {
+                                call.respond(auth.error.first, auth.error.second)
+                                return@post
+                            }
                             val start = System.currentTimeMillis()
                             val req = call.receive<VisionRequest>()
                             if (!engine.isReady) {
@@ -217,18 +275,40 @@ class HttpApiServer(
                                 )
                                 return@post
                             }
+                            val promptTokens = usageTracker.estimateTokenCount(req.prompt)
                             val tokens = engine.analyzeImage(req.imagePath, req.prompt).toList()
                             val response = tokens.joinToString("")
                             val ms = System.currentTimeMillis() - start
-                            onRequest(RequestLogEntry(endpoint = "/vision", responseTimeMs = ms, statusCode = 200))
+                            auth.keyId?.let { usageTracker.trackTokens(it, promptTokens, tokens.size) }
+                            onRequest(
+                                RequestLogEntry(
+                                    endpoint = "/vision",
+                                    responseTimeMs = ms,
+                                    statusCode = 200,
+                                    apiKeyId = auth.keyId,
+                                    tokensGenerated = tokens.size
+                                )
+                            )
                             call.respond(
                                 ChatResponse(response = response, tokens = tokens.size, ms = ms)
                             )
                         }
 
                         post("/reset") {
+                            val auth = authenticate(call.request.headers[HttpHeaders.Authorization])
+                            if (auth.error != null) {
+                                call.respond(auth.error.first, auth.error.second)
+                                return@post
+                            }
                             engine.clearHistory()
-                            onRequest(RequestLogEntry(endpoint = "/reset", responseTimeMs = 0, statusCode = 200))
+                            onRequest(
+                                RequestLogEntry(
+                                    endpoint = "/reset",
+                                    responseTimeMs = 0,
+                                    statusCode = 200,
+                                    apiKeyId = auth.keyId
+                                )
+                            )
                             call.respond(mapOf("status" to "conversation cleared"))
                         }
                     }
@@ -241,6 +321,69 @@ class HttpApiServer(
             }
         }
         throw IllegalStateException("Could not bind to any port (8080-8082)")
+    }
+
+    private fun authenticate(authHeader: String?): AuthResult {
+        if (!licenseValidator.isLicensed()) {
+            return AuthResult(
+                apiKey = null,
+                error = Pair(
+                    HttpStatusCode.PaymentRequired,
+                    ErrorResponse("License required — activate a LogiclemonAI license to use this API", 402)
+                ),
+                keyId = null
+            )
+        }
+        if (!licenseValidator.hasFeature(LicenseValidator.FEATURE_SERVER)) {
+            return AuthResult(
+                apiKey = null,
+                error = Pair(
+                    HttpStatusCode.PaymentRequired,
+                    ErrorResponse("Your license does not include the server API feature", 402)
+                ),
+                keyId = null
+            )
+        }
+        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+            return AuthResult(
+                apiKey = null,
+                error = Pair(
+                    HttpStatusCode.Unauthorized,
+                    ErrorResponse("Missing or invalid Authorization header. Use: Bearer <api-key>", 401)
+                ),
+                keyId = null
+            )
+        }
+        val rawKey = authHeader.removePrefix("Bearer ").trim()
+        val apiKey = apiKeyManager.validateKey(rawKey)
+        if (apiKey == null) {
+            return AuthResult(
+                apiKey = null,
+                error = Pair(
+                    HttpStatusCode.Forbidden,
+                    ErrorResponse("Invalid or revoked API key", 403)
+                ),
+                keyId = null
+            )
+        }
+        if (!rateLimiter.isAllowed(apiKey.id)) {
+            val retryAfter = rateLimiter.getResetMs(apiKey.id) / 1000
+            return AuthResult(
+                apiKey = null,
+                error = Pair(
+                    HttpStatusCode.TooManyRequests,
+                    ErrorResponse("Rate limit exceeded. Try again in ${retryAfter}s", 429)
+                ),
+                keyId = null
+            )
+        }
+        return AuthResult(apiKey = apiKey, error = null, keyId = apiKey.id)
+    }
+
+    fun adminAuthenticate(authHeader: String?): Boolean {
+        if (authHeader == null || !authHeader.startsWith("Bearer ")) return false
+        val rawKey = authHeader.removePrefix("Bearer ").trim()
+        return apiKeyManager.validateKey(rawKey) != null
     }
 
     fun stop() {

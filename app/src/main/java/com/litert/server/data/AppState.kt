@@ -1,5 +1,6 @@
 package com.litert.server.data
 
+import com.litert.server.auth.LicenseInfo
 import kotlinx.serialization.Serializable
 
 enum class AppStatus {
@@ -23,14 +24,18 @@ data class AppState(
     val serverPort: Int = 8080,
     val isGpuBackend: Boolean = true,
     val engineReady: Boolean = false,
-    val requestLog: List<RequestLogEntry> = emptyList()
+    val requestLog: List<RequestLogEntry> = emptyList(),
+    val licenseInfo: LicenseInfo = LicenseInfo(),
+    val apiKeyCount: Int = 0
 )
 
 data class RequestLogEntry(
     val timestamp: Long = System.currentTimeMillis(),
     val endpoint: String,
     val responseTimeMs: Long,
-    val statusCode: Int
+    val statusCode: Int,
+    val apiKeyId: String? = null,
+    val tokensGenerated: Int = 0
 )
 
 data class ChatMessage(
